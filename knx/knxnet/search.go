@@ -156,7 +156,7 @@ func (req *SearchReqExt) Unpack(data []byte) (n uint, err error) {
 		case ParameterTypeRequestDIBs:
 			param = &RequestDIBs{}
 		default:
-			fmt.Printf("Found unsupported parameter type: %d\n", ty)
+			// log.Printf("Found unsupported parameter type: %d\n", ty)
 			continue
 		}
 
@@ -520,7 +520,7 @@ func (res *SearchResExt) Unpack(data []byte) (n uint, err error) {
 			dib = &ManufacturerDataDIB{}
 
 		default:
-			fmt.Printf("Found unsupported DIB with code: 0x%02x", uint8(ty))
+			// log.Printf("Found unsupported DIB with code: 0x%02x", uint8(ty))
 			continue
 		}
 

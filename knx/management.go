@@ -235,10 +235,8 @@ func (conn *P2PConnection) serve() {
 			select {
 			case conn.inbound <- msg:
 				// Successfully forwarded the message.
-
 			default:
-				// Inbound channel is full, log a warning.
-				fmt.Printf("Warning: P2PConn inbound channel for %s is full, discarding message: %T\n", conn.targetAddr, msg)
+				// Inbound channel is full, discard the message.
 			}
 		}
 	}
