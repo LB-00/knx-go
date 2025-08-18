@@ -14,16 +14,27 @@ import (
 
 // P2PConnection represents a point-to-point connection to a bus device.
 type P2PConnection struct {
-	tunnel     *Tunnel             // Underlying tunneling connection
-	inbound    chan cemi.Message   // Filtered messages for this connection
-	targetAddr cemi.IndividualAddr // Individual Address of the target bus device
-	seqNumber  uint8               // Sequence number (4 bits)
-	rateLimit  uint                // Rate limit for sending messages
-	lastSend   time.Time           // Time of last sent message
-	connected  bool                // Whether the connection is established
-	done       chan struct{}
-	wait       sync.WaitGroup
-	mu         sync.Mutex
+	// Underlying tunnelling connection
+	tunnel *Tunnel
+
+	// Individual Address of the target bus device
+	targetAddr cemi.IndividualAddr
+
+	// Rate limiting
+	rateLimit uint
+	lastSend  time.Time
+
+	// Connection state
+	seqNumber uint8 // (4 bits)
+	connected bool
+	mu        sync.Mutex
+
+	// Incoming requests for this connection
+	inbound chan cemi.Message
+
+	// Goroutine controller
+	done chan struct{}
+	wait sync.WaitGroup
 }
 
 // NewP2PConnection creates a new point-to-point connection to a device.
@@ -51,6 +62,11 @@ func NewP2PConnection(tunnel *Tunnel, addr cemi.IndividualAddr) (*P2PConnection,
 
 	return conn, nil
 }
+
+var (
+	errAckTimeout = errors.New("ack timeout reached")
+	errConnClosed = errors.New("connection was closed")
+)
 
 // Send sends a cEMI telegram over the point-to-point connection to the device
 // and waits for a response matching the expected command.
@@ -81,20 +97,24 @@ func (conn *P2PConnection) Send(req cemi.Message, exp cemi.APCI, t time.Duration
 	}
 
 	// Wait for a response from the device.
-	timeout := time.After(t) // 6 * time.Second
+	timeout := time.After(t)
 
 	for {
 		select {
 		// The response has timed out.
 		case <-timeout:
-			return nil, errors.New("response timed out")
+			return nil, errResponseTimeout
 
 		// The connection has been closed.
 		case <-conn.done:
-			return nil, errors.New("connection was closed")
+			return nil, errConnClosed
 
-		// A response has been received.
-		case res := <-conn.inbound:
+		// A message has been received or the inbound channel is closed.
+		case res, open := <-conn.inbound:
+			if !open {
+				return nil, errors.New("connection's inbound channel is closed")
+			}
+
 			// Messages other than Indication primitives can be ignored.
 			ind, ok := res.(*cemi.LDataInd)
 			if !ok {
@@ -137,8 +157,6 @@ func (conn *P2PConnection) Disconnect() error {
 	// Create and send a T_DISCONNECT request.
 	req := cemi.NewDiscReq(conn.tunnel.SourceAddr(), conn.targetAddr)
 	err := conn.tunnel.Send(req)
-
-	// TODO: Wait for L_Data.con with T_DISCONNECT?
 
 	// Mark as disconnected regardless of the send success.
 	conn.mu.Lock()
@@ -190,8 +208,8 @@ func (conn *P2PConnection) requestConn() error {
 		case <-timeout:
 			return errResponseTimeout
 
-		// A message has been received or the channel has been closed.
-		case msg, open := <-conn.tunnel.inbound:
+		// A message has been received or the tunnel is closed.
+		case msg, open := <-conn.tunnel.Inbound():
 			if !open {
 				return errors.New("tunnel was closed before a connection could be established")
 			}
@@ -210,7 +228,8 @@ func (conn *P2PConnection) requestConn() error {
 	}
 }
 
-// serve processes messages from the tunnels inbound channel.
+// serve processes messages from the tunnels inbound channel and
+// forwards only those intended for this point-to-point connection.
 func (conn *P2PConnection) serve() {
 	defer conn.wait.Done()
 	defer close(conn.inbound)
@@ -228,8 +247,14 @@ func (conn *P2PConnection) serve() {
 				return
 			}
 
-			if conn.handleDisconnect(msg) {
+			// Ensure the message is for this connection.
+			if !conn.verifyOrigin(msg) {
 				continue
+			}
+
+			// The target might send a disconnect request at any moment.
+			if conn.handleDisc(msg) {
+				return
 			}
 
 			select {
@@ -242,39 +267,51 @@ func (conn *P2PConnection) serve() {
 	}
 }
 
-// handleDisconnect processes a disconnect requests received from the tunnel.
-func (conn *P2PConnection) handleDisconnect(msg cemi.Message) bool {
+// verifyOrigin ensures the message is for this connection.
+func (conn *P2PConnection) verifyOrigin(msg cemi.Message) bool {
+	var src uint16
+	var dst uint16
+
+	switch m := msg.(type) {
+	case *cemi.LDataInd:
+		src, dst = uint16(m.Source), m.Destination
+	case *cemi.LDataCon:
+		src, dst = uint16(m.Source), m.Destination
+	case *cemi.LDataReq:
+		src, dst = uint16(m.Source), m.Destination
+	default:
+		return false
+	}
+
+	return src == uint16(conn.targetAddr) && dst == uint16(conn.tunnel.SourceAddr())
+}
+
+// handleDisc processes a disconnect request received from the tunnel.
+func (conn *P2PConnection) handleDisc(msg cemi.Message) bool {
 	// We only care about L_Data.ind messages.
 	ind, ok := msg.(*cemi.LDataInd)
 	if !ok {
 		return false
 	}
 
-	// Ensure the message is for this connection.
-	if ind.LData.Destination != uint16(conn.targetAddr) || ind.LData.Source != conn.tunnel.SourceAddr() {
+	// Check if the message is a disconnect request.
+	if _, ok := ind.LData.Data.(*cemi.ControlDisc); !ok {
 		return false
 	}
 
-	// Check if the message is a disconnect request.
-	if _, ok := ind.LData.Data.(*cemi.ControlDisc); ok {
-		if !conn.connected {
-			return true
-		}
-
-		conn.Disconnect()
-
-		// Signal disconnection.
-		select {
-		case <-conn.done:
-			// Already closed.
-		default:
-			close(conn.done)
-		}
-
+	if !conn.connected {
 		return true
 	}
 
-	return false
+	// Signal disconnection.
+	select {
+	case <-conn.done:
+		// Already closed.
+	default:
+		close(conn.done)
+	}
+
+	return true
 }
 
 // handleTunnelClosed handles the case when the tunnel's inbound channel is closed.
@@ -313,14 +350,18 @@ func (conn *P2PConnection) awaitAck() error {
 		select {
 		// The ACK has timed out.
 		case <-timeout:
-			return errors.New("timed out while waiting for ACK")
+			return errAckTimeout
 
 		// The connection has been closed.
 		case <-conn.done:
-			return errors.New("connection was closed")
+			return errConnClosed
 
-		// A response has been received.
-		case res := <-conn.inbound:
+		// A message has been received or the inbound channel is closed.
+		case res, open := <-conn.inbound:
+			if !open {
+				return errors.New("connection's inbound channel is closed")
+			}
+
 			// The Ack must be encapsulated in an indication primitive.
 			ind, ok := res.(*cemi.LDataInd)
 			if !ok {
@@ -333,10 +374,7 @@ func (conn *P2PConnection) awaitAck() error {
 			}
 
 			if ack.SeqNumber != conn.seqNumber {
-				return fmt.Errorf(
-					"ack sequence number %d must match request sequence number %d",
-					ack.SeqNumber, conn.seqNumber,
-				)
+				continue
 			}
 
 			return nil
@@ -349,14 +387,14 @@ func (conn *P2PConnection) awaitAck() error {
 func (conn *P2PConnection) setSeqNum(req cemi.Message, seq uint8) error {
 
 	// Set the sequence number in the request.
-	ind, ok := req.(*cemi.LDataReq)
+	r, ok := req.(*cemi.LDataReq)
 	if !ok {
 		return fmt.Errorf("expected LDataReq, got %T", req)
 	}
 
-	app, ok := ind.LData.Data.(*cemi.AppData)
+	app, ok := r.LData.Data.(*cemi.AppData)
 	if !ok {
-		return fmt.Errorf("expected AppData, got %T", ind.LData.Data)
+		return fmt.Errorf("expected AppData, got %T", r.LData.Data)
 	}
 
 	app.Numbered = true

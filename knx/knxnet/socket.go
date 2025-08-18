@@ -340,6 +340,15 @@ func serveSocket(conn *net.Conn, inbound chan<- Service) {
 			continue
 		}
 
-		inbound <- payload
+		// Timeout to avoid an improbable hang.
+		timeout := time.After(30 * time.Second)
+
+		select {
+		case inbound <- payload:
+			// Successfully forwarded the message.
+		case <-timeout:
+			util.Log(conn, "Hard timeout reached")
+			return
+		}
 	}
 }
